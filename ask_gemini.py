@@ -24,8 +24,9 @@ CHECK_PID_PATH = Path("/tmp/quiz_check.pid")
 
 DEFAULT_AGY_CANDIDATES = (
     Path.home() / ".local" / "bin" / "agy",
-    Path("/opt/homebrew/bin/agy"),
     Path("/usr/local/bin/agy"),
+    Path("/usr/bin/agy"),
+    Path("/home/linuxbrew/.linuxbrew/bin/agy"),
 )
 DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_TIMEOUT_SECONDS = 0
@@ -160,14 +161,156 @@ def normalize_answer(raw_answer: str) -> str:
     return cleaned
 
 
+def _parse_screen_region() -> tuple[int, int, int, int] | None:
+    raw = os.environ.get("SCREEN_REGION", "").strip()
+    if not raw:
+        return None
+    parts = [int(p.strip()) for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError("SCREEN_REGION musi mieć format: x,y,szerokosc,wysokosc")
+    x, y, w, h = parts
+    if w <= 0 or h <= 0:
+        raise ValueError("Szerokość i wysokość SCREEN_REGION muszą być dodatnie.")
+    return x, y, w, h
+
+
+def _capture_via_xdg_portal(dest_png: Path, timeout_ms: int = 15000) -> bool:
+    """Capture screen via org.freedesktop.portal.Screenshot (GNOME/KDE Wayland)."""
+    try:
+        from urllib.parse import unquote, urlparse
+
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+    except Exception:
+        return False
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    token = f"quiz_helper_{os.getpid()}"
+    sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+    expected_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+
+    loop = GLib.MainLoop()
+    result: dict[str, str | int] = {"code": -1, "uri": ""}
+
+    def on_response(_conn, _sender, _obj_path, _iface, _signal, params, _user_data) -> None:
+        code, details = params.unpack()
+        result["code"] = code
+        result["uri"] = details.get("uri", "")
+        loop.quit()
+
+    sub_id = bus.signal_subscribe(
+        "org.freedesktop.portal.Desktop",
+        "org.freedesktop.portal.Request",
+        "Response",
+        expected_path,
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_response,
+        None,
+    )
+    timeout_id = GLib.timeout_add(timeout_ms, loop.quit)
+    try:
+        options = {
+            "handle_token": GLib.Variant("s", token),
+            "interactive": GLib.Variant("b", False),
+        }
+        bus.call_sync(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot",
+            "Screenshot",
+            GLib.Variant("(sa{sv})", ("", options)),
+            GLib.VariantType("(o)"),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+        )
+        loop.run()
+    except Exception:
+        return False
+    finally:
+        GLib.source_remove(timeout_id)
+        bus.signal_unsubscribe(sub_id)
+
+    if result["code"] != 0 or not result["uri"]:
+        return False
+    src_path = Path(unquote(urlparse(str(result["uri"])).path))
+    if not src_path.is_file():
+        return False
+    shutil.move(str(src_path), str(dest_png))
+    return True
+
+
+def _capture_raw_image(tmp_png: Path):
+    """Capture full screen into a PIL Image using the best available Linux backend."""
+    from PIL import Image
+
+    is_wayland = (
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY"))
+    )
+
+    if not is_wayland:
+        try:
+            import mss
+
+            with mss.mss() as sct:
+                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                shot = sct.grab(monitor)
+                return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        except Exception:
+            pass
+
+    cli_candidates: list[list[str]] = []
+    if is_wayland:
+        if shutil.which("grim"):
+            proc = subprocess.run(["grim", str(tmp_png)], capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and tmp_png.is_file():
+                with Image.open(tmp_png) as img:
+                    return img.convert("RGB")
+        if _capture_via_xdg_portal(tmp_png):
+            with Image.open(tmp_png) as img:
+                return img.convert("RGB")
+        if shutil.which("gnome-screenshot"):
+            cli_candidates.append(["gnome-screenshot", "-f", str(tmp_png)])
+        if shutil.which("spectacle"):
+            cli_candidates.append(["spectacle", "-b", "-n", "-o", str(tmp_png)])
+    else:
+        if shutil.which("scrot"):
+            cli_candidates.append(["scrot", "-o", str(tmp_png)])
+        if shutil.which("maim"):
+            cli_candidates.append(["maim", str(tmp_png)])
+        if shutil.which("gnome-screenshot"):
+            cli_candidates.append(["gnome-screenshot", "-f", str(tmp_png)])
+        if shutil.which("import"):
+            cli_candidates.append(["import", "-window", "root", str(tmp_png)])
+
+    for cmd in cli_candidates:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0 and tmp_png.is_file():
+            with Image.open(tmp_png) as img:
+                return img.convert("RGB")
+
+    raise RuntimeError(
+        "Nie udało się wykonać zrzutu ekranu. Zainstaluj gnome-screenshot / grim (Wayland) "
+        "lub scrot / mss (X11), albo zezwól na zrzuty w portalu pulpitu."
+    )
+
+
 def capture_screenshot(output_path: Path) -> None:
     """Capture screen silently to output_path, optionally cropped to SCREEN_REGION."""
-    cmd = ["screencapture", "-x", "-t", "jpg"]
-    region = os.environ.get("SCREEN_REGION", "").strip()
-    if region:
-        cmd.extend(["-R", region])
-    cmd.append(str(output_path))
-    subprocess.run(cmd, check=True)
+    tmp_png = output_path.with_suffix(".tmp.png")
+    try:
+        img = _capture_raw_image(tmp_png)
+        region = _parse_screen_region()
+        if region is not None:
+            x, y, w, h = region
+            img = img.crop((x, y, x + w, y + h))
+        img.convert("RGB").save(output_path, format="JPEG", quality=92)
+    finally:
+        tmp_png.unlink(missing_ok=True)
 
 
 def query_agy(image_path: Path) -> str:

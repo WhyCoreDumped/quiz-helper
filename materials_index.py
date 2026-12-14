@@ -1,4 +1,4 @@
-"""Local SQLite FTS5 indexer & Apple Vision OCR searcher for course materials."""
+"""Local SQLite FTS5 indexer & Tesseract OCR searcher for course materials."""
 
 from __future__ import annotations
 
@@ -46,44 +46,61 @@ class IndexStats:
     total_chunks: int
 
 
-def ocr_image_bytes(data: bytes) -> str:
-    """Run Apple Vision OCR on raw image bytes (PNG/JPG)."""
-    import Vision
-    from Foundation import NSData
+def _tesseract_lang() -> str:
+    """Return available Tesseract language pack preference (pol+eng -> eng)."""
+    proc = subprocess.run(
+        ["tesseract", "--list-langs"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        langs = {line.strip() for line in proc.stdout.splitlines()[1:] if line.strip()}
+        preferred = [lang for lang in ("pol", "eng") if lang in langs]
+        if preferred:
+            return "+".join(preferred)
+    return "eng"
 
-    ns_data = NSData.dataWithBytes_length_(data, len(data))
-    handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(ns_data, None)
-    return _run_vision_ocr(handler)
+
+def _run_tesseract_ocr(png_bytes: bytes) -> str:
+    if shutil.which("tesseract") is None:
+        raise RuntimeError(
+            "Brak programu 'tesseract'. Zainstaluj: sudo apt install tesseract-ocr tesseract-ocr-pol"
+        )
+    proc = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", _tesseract_lang()],
+        input=png_bytes,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Tesseract OCR failed: {err}")
+    return proc.stdout.decode("utf-8", errors="replace").strip()
+
+
+def ocr_image_bytes(data: bytes) -> str:
+    """Run Tesseract OCR on raw image bytes (PNG/JPG)."""
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as img:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="PNG")
+        return _run_tesseract_ocr(buf.getvalue())
 
 
 def ocr_image_path(image_path: Path) -> str:
-    """Run Apple Vision OCR on an image file path."""
-    import Vision
-    from Foundation import NSURL
+    """Run Tesseract OCR on an image file path."""
+    import io
 
-    url = NSURL.fileURLWithPath_(str(image_path))
-    handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(url, None)
-    return _run_vision_ocr(handler)
+    from PIL import Image
 
-
-def _run_vision_ocr(handler) -> str:
-    import Vision
-
-    request = Vision.VNRecognizeTextRequest.alloc().init()
-    request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-    request.setUsesLanguageCorrection_(True)
-    request.setRecognitionLanguages_(["pl-PL", "en-US"])
-
-    success, error = handler.performRequests_error_([request], None)
-    if not success:
-        raise RuntimeError(f"Vision OCR failed: {error}")
-
-    lines: list[str] = []
-    for obs in request.results() or []:
-        candidates = obs.topCandidates_(1)
-        if candidates and len(candidates) > 0:
-            lines.append(str(candidates[0].string()))
-    return "\n".join(lines).strip()
+    with Image.open(image_path) as img:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="PNG")
+        return _run_tesseract_ocr(buf.getvalue())
 
 
 def _split_long_text(text: str, max_chars: int = 1600, overlap: int = 150) -> list[str]:
@@ -172,20 +189,62 @@ def _extract_pptx_chunks(path: Path, rel_path: str) -> list[tuple[int | None, st
     return results
 
 
+def _extract_docx_text(path: Path) -> str:
+    from docx import Document
+
+    doc = Document(str(path))
+    lines: list[str] = []
+    for para in doc.paragraphs:
+        txt = para.text.strip()
+        if txt:
+            lines.append(txt)
+    for table in doc.tables:
+        for row in table.rows:
+            row_txt = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+            if row_txt:
+                lines.append(row_txt)
+    return "\n".join(lines).strip()
+
+
+def _extract_legacy_doc_text(path: Path) -> str:
+    for tool in ("antiword", "catdoc"):
+        tool_bin = shutil.which(tool)
+        if tool_bin:
+            proc = subprocess.run(
+                [tool_bin, str(path)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+
+    soffice = shutil.which("libreoffice") or shutil.which("soffice")
+    if soffice:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = subprocess.run(
+                [soffice, "--headless", "--convert-to", "txt:Text", "--outdir", tmpdir, str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            txt_path = Path(tmpdir) / f"{path.stem}.txt"
+            if proc.returncode == 0 and txt_path.is_file():
+                return txt_path.read_text(encoding="utf-8", errors="replace").strip()
+    return ""
+
+
 def _extract_doc_chunks(path: Path, rel_path: str) -> list[tuple[int | None, str, str]]:
-    textutil_bin = shutil.which("textutil") or "/usr/bin/textutil"
-    if not Path(textutil_bin).exists():
-        return []
-    proc = subprocess.run(
-        [textutil_bin, "-convert", "txt", "-stdout", str(path)],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=False,
-    )
-    if proc.returncode != 0:
-        return []
-    raw = proc.stdout.strip()
+    if path.suffix.lower() == ".docx":
+        try:
+            raw = _extract_docx_text(path)
+        except Exception:
+            raw = ""
+    else:
+        raw = _extract_legacy_doc_text(path)
     if not raw:
         return []
     parts = _split_long_text(raw)

@@ -1,17 +1,27 @@
-"""Simple macOS menu bar indicator with native global hotkeys (no Shortcuts banner)."""
+"""Ubuntu system tray / AppIndicator widget with optional X11 global hotkeys."""
 
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 from pathlib import Path
 
-import AppKit
-import Quartz
-import rumps
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+try:
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator
+except ValueError:
+    gi.require_version("AppIndicator3", "0.1")
+    from gi.repository import AppIndicator3 as AppIndicator
+
+from gi.repository import Gdk, GLib, Gtk
 
 from ask_gemini import ENV_PATH, load_env_file
 from materials_index import get_index_status, sync_index
@@ -22,6 +32,7 @@ ANSWER_PATH = Path("/tmp/quiz_answer.txt")
 TOPIC_PATH = Path("/tmp/quiz_topic.txt")
 MATERIALS_DIR_PATH = Path("/tmp/quiz_materials_dir.txt")
 TRIGGER_PATH = Path("/tmp/quiz_trigger")
+TOGGLE_TRIGGER_PATH = Path("/tmp/quiz_toggle")
 LOG_PATH = Path("/tmp/quiz_helper.log")
 PID_PATH = Path("/tmp/quiz_menubar.pid")
 
@@ -30,81 +41,26 @@ TOPIC_PRESETS: list[tuple[str, str]] = [
     ("Auto (dowolny)", ""),
 ]
 
-MODIFIER_MASK = (
-    Quartz.kCGEventFlagMaskCommand
-    | Quartz.kCGEventFlagMaskAlternate
-    | Quartz.kCGEventFlagMaskControl
-    | Quartz.kCGEventFlagMaskShift
-)
-
-KEY_ALIASES: dict[str, tuple[set[str], set[int]]] = {
-    "§": ({"§", "±"}, {10}),
-    "section": ({"§", "±"}, {10}),
-    "`": ({"`", "~"}, {50}),
-    "1": ({"1"}, {18}),
-    "2": ({"2"}, {19}),
-    "3": ({"3"}, {20}),
-    "4": ({"4"}, {21}),
-    "7": ({"7"}, {26}),
-    "f7": (set(), {98}),
-    "f8": (set(), {100}),
-    "f9": (set(), {101}),
-}
-
-FLAG_MAP = {
-    "cmd": Quartz.kCGEventFlagMaskCommand,
-    "command": Quartz.kCGEventFlagMaskCommand,
-    "opt": Quartz.kCGEventFlagMaskAlternate,
-    "option": Quartz.kCGEventFlagMaskAlternate,
-    "alt": Quartz.kCGEventFlagMaskAlternate,
-    "ctrl": Quartz.kCGEventFlagMaskControl,
-    "control": Quartz.kCGEventFlagMaskControl,
-    "shift": Quartz.kCGEventFlagMaskShift,
-}
-
-
-def parse_hotkey(spec: str) -> tuple[int, set[str], set[int]]:
-    """Parse hotkey spec like 'cmd+§' or 'ctrl+1' into (flags, chars, keycodes)."""
-    parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
-    if not parts:
-        return 0, set(), set()
-    flags = 0
-    for mod in parts[:-1]:
-        flags |= FLAG_MAP.get(mod, 0)
-    key = parts[-1]
-    if key in KEY_ALIASES:
-        chars, codes = KEY_ALIASES[key]
-        return flags, set(chars), set(codes)
-    return flags, {key}, set()
-
-
-def cgevent_matches_hotkey(event, parsed: tuple[int, set[str], set[int]]) -> bool:
-    """Return True if a Quartz CGEventRef keyDown matches the parsed hotkey."""
-    req_flags, chars, codes = parsed
-    if not chars and not codes:
-        return False
-    ev_flags = int(Quartz.CGEventGetFlags(event)) & int(MODIFIER_MASK)
-    if ev_flags != req_flags:
-        return False
-    ev_code = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode))
-    if ev_code in codes:
-        return True
-    try:
-        ns_ev = AppKit.NSEvent.eventWithCGEvent_(event)
-        ev_char = (ns_ev.charactersIgnoringModifiers() or "").lower() if ns_ev is not None else ""
-    except Exception:
-        ev_char = ""
-    return ev_char in chars
-
-
 BAR_STATUS_SYMBOLS = {
     "?": "-2",
     "…": "-1",
 }
 
+PYNPUT_MODIFIERS = {
+    "ctrl": "<ctrl>",
+    "control": "<ctrl>",
+    "alt": "<alt>",
+    "opt": "<alt>",
+    "option": "<alt>",
+    "shift": "<shift>",
+    "super": "<cmd>",
+    "cmd": "<cmd>",
+    "command": "<cmd>",
+}
+
 
 def format_bar_title(answer: str) -> str:
-    """Keep menu bar title short, map status symbols, and always end with '°C'."""
+    """Keep indicator title short, map status symbols, and always end with '°C'."""
     clean = " ".join(answer.split()) or "?"
     mapped = BAR_STATUS_SYMBOLS.get(clean, clean)
     formatted = mapped if mapped.endswith("°C") else f"{mapped}°C"
@@ -113,11 +69,76 @@ def format_bar_title(answer: str) -> str:
     return formatted[: MAX_TITLE_LEN - 2] + "…°C"
 
 
-class QuizMenuBarApp(rumps.App):
-    """Menu bar app showing the latest answer written by ask_gemini.py."""
+def _to_pynput_hotkey(spec: str) -> str | None:
+    """Convert hotkey spec like 'ctrl+alt+q' or 'ctrl+f8' to pynput format."""
+    parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
+    if not parts:
+        return None
+    converted: list[str] = []
+    for mod in parts[:-1]:
+        mapped = PYNPUT_MODIFIERS.get(mod)
+        if not mapped:
+            return None
+        converted.append(mapped)
+    key = parts[-1]
+    if len(key) > 1 and not key.startswith("<"):
+        key = f"<{key}>"
+    converted.append(key)
+    return "+".join(converted)
+
+
+def _copy_to_clipboard(text: str) -> None:
+    """Copy text using Wayland/X11 CLI tools with Gtk.Clipboard fallback."""
+    is_wayland = (
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY"))
+    )
+    if is_wayland and shutil.which("wl-copy"):
+        subprocess.run(["wl-copy"], input=text, text=True, check=False)
+    elif shutil.which("xclip"):
+        subprocess.run(["xclip", "-selection", "clipboard"], input=text, text=True, check=False)
+    elif shutil.which("xsel"):
+        subprocess.run(["xsel", "--clipboard", "--input"], input=text, text=True, check=False)
+
+    def _gtk_copy() -> bool:
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()
+        return False
+
+    GLib.idle_add(_gtk_copy)
+
+
+def _show_info_dialog(title: str, message: str) -> None:
+    """Display an informational dialog via zenity or Gtk.MessageDialog."""
+    if shutil.which("zenity"):
+        subprocess.run(
+            ["zenity", "--info", "--title", title, "--text", message, "--no-markup"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return
+
+    def _gtk_dialog() -> bool:
+        dialog = Gtk.MessageDialog(
+            flags=0,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        dialog.format_secondary_text(message)
+        dialog.run()
+        dialog.destroy()
+        return False
+
+    GLib.idle_add(_gtk_dialog)
+
+
+class QuizTrayApp:
+    """Ubuntu AppIndicator tray app showing the latest answer written by ask_gemini.py."""
 
     def __init__(self) -> None:
-        super().__init__(format_bar_title("?"))
         load_env_file(ENV_PATH)
 
         self.last_value: str | None = None
@@ -127,149 +148,150 @@ class QuizMenuBarApp(rumps.App):
         self._poll_count: int = 0
         self.full_answer: str = "?"
         self._visible: bool = True
-        self._icon_applied: bool = False
+        self._updating_topic_ui: bool = False
         self._dialog_lock = threading.Lock()
         self._index_lock = threading.Lock()
-        self._event_tap = None
-        self._runloop_source = None
-        self._tap_callback = None
+        self._hotkey_listener = None
 
-        self.check_spec = os.environ.get("HOTKEY_CHECK", "cmd+§").strip()
-        self.toggle_spec = os.environ.get("HOTKEY_TOGGLE", "ctrl+§").strip()
-        self.check_hotkey = parse_hotkey(self.check_spec)
-        self.toggle_hotkey = parse_hotkey(self.toggle_spec)
-
-        self.full_answer_item = rumps.MenuItem(
-            "Odp: ?", callback=self.show_full_answer
+        self.indicator = AppIndicator.Indicator.new(
+            "quiz-helper",
+            "weather-overcast-symbolic",
+            AppIndicator.IndicatorCategory.APPLICATION_STATUS,
         )
-        self.topic_menu = rumps.MenuItem("Temat: Auto (dowolny)")
-        self.preset_items: dict[str, rumps.MenuItem] = {}
+        self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        self.indicator.set_label(format_bar_title("?"), "")
+
+        self.menu = Gtk.Menu()
+
+        self.full_answer_item = Gtk.MenuItem(label="Odp: ?")
+        self.full_answer_item.connect("activate", self.show_full_answer)
+        self.menu.append(self.full_answer_item)
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        check_item = Gtk.MenuItem(label="Sprawdź teraz")
+        check_item.connect("activate", self.check_now)
+        self.menu.append(check_item)
+
+        self.topic_menu_item = Gtk.MenuItem(label="Temat: Auto (dowolny)")
+        self.topic_submenu = Gtk.Menu()
+        self.topic_menu_item.set_submenu(self.topic_submenu)
+        self.preset_items: dict[str, Gtk.CheckMenuItem] = {}
 
         for label, value in TOPIC_PRESETS:
-            item = rumps.MenuItem(
-                label,
-                callback=lambda sender, lbl=label, val=value: self.set_topic(lbl, val),
-            )
+            item = Gtk.CheckMenuItem(label=label)
+            item.connect("toggled", self._on_preset_toggled, label, value)
             self.preset_items[label] = item
-            self.topic_menu.add(item)
+            self.topic_submenu.append(item)
 
-        self.custom_topic_item = rumps.MenuItem("Własny temat...", callback=self.set_custom_topic)
-        self.topic_menu.add(rumps.separator)
-        self.topic_menu.add(self.custom_topic_item)
+        self.topic_submenu.append(Gtk.SeparatorMenuItem())
+        self.custom_topic_item = Gtk.CheckMenuItem(label="Własny temat...")
+        self.custom_topic_item.connect("toggled", self._on_custom_topic_toggled)
+        self.topic_submenu.append(self.custom_topic_item)
+        self.menu.append(self.topic_menu_item)
 
-        self.materials_menu = rumps.MenuItem("Materiały: Brak")
-        self.materials_status_item = rumps.MenuItem("Brak wybranego folderu")
-        self.materials_menu.add(self.materials_status_item)
-        self.materials_menu.add(rumps.separator)
-        self.materials_menu.add(rumps.MenuItem("Wybierz folder...", callback=self.choose_materials_dir))
-        self.materials_menu.add(rumps.MenuItem("Przygotuj materiały", callback=self.prepare_materials))
-        self.materials_menu.add(rumps.MenuItem("Przebuduj od zera", callback=self.reindex_materials))
-        self.materials_menu.add(rumps.MenuItem("Wyczyść materiały", callback=self.clear_materials_dir))
+        self.materials_menu_item = Gtk.MenuItem(label="Materiały: Brak")
+        self.materials_submenu = Gtk.Menu()
+        self.materials_menu_item.set_submenu(self.materials_submenu)
+
+        self.materials_status_item = Gtk.MenuItem(label="Brak wybranego folderu")
+        self.materials_status_item.set_sensitive(False)
+        self.materials_submenu.append(self.materials_status_item)
+        self.materials_submenu.append(Gtk.SeparatorMenuItem())
+
+        for label, handler in (
+            ("Wybierz folder...", self.choose_materials_dir),
+            ("Przygotuj materiały", self.prepare_materials),
+            ("Przebuduj od zera", self.reindex_materials),
+            ("Wyczyść materiały", self.clear_materials_dir),
+        ):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", handler)
+            self.materials_submenu.append(item)
+        self.menu.append(self.materials_menu_item)
+
+        clear_item = Gtk.MenuItem(label="Wyczyść")
+        clear_item.connect("activate", self.clear_answer)
+        self.menu.append(clear_item)
+
+        err_item = Gtk.MenuItem(label="Ostatni błąd")
+        err_item.connect("activate", self.show_last_error)
+        self.menu.append(err_item)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+        quit_item = Gtk.MenuItem(label="Zakończ")
+        quit_item.connect("activate", lambda _: Gtk.main_quit())
+        self.menu.append(quit_item)
+
+        self.menu.show_all()
+        self.indicator.set_menu(self.menu)
 
         self.sync_topic_checkmarks()
         self.sync_materials_label()
-
-        self.menu = [
-            self.full_answer_item,
-            rumps.separator,
-            rumps.MenuItem("Sprawdź teraz", callback=self.check_now),
-            self.topic_menu,
-            self.materials_menu,
-            rumps.MenuItem("Wyczyść", callback=self.clear_answer),
-            rumps.MenuItem("Ostatni błąd", callback=self.show_last_error),
-        ]
-
         self._setup_hotkeys()
+        GLib.timeout_add(200, self.poll_state)
 
     def _setup_hotkeys(self) -> None:
-        has_access = bool(Quartz.CGPreflightListenEventAccess())
-        if not has_access:
-            Quartz.CGRequestListenEventAccess()
-            has_access = bool(Quartz.CGPreflightListenEventAccess())
-
-        if has_access:
-            self._attach_event_tap()
-
-    def _attach_event_tap(self) -> None:
-        if self._event_tap is not None:
-            return
-
-        def tap_callback(proxy, event_type, event, refcon):
-            if event_type in (
-                Quartz.kCGEventTapDisabledByTimeout,
-                Quartz.kCGEventTapDisabledByUserInput,
-            ):
-                if self._event_tap is not None:
-                    Quartz.CGEventTapEnable(self._event_tap, True)
-                return event
-
-            if event_type != Quartz.kCGEventKeyDown:
-                return event
-
-            autorepeat = Quartz.CGEventGetIntegerValueField(
-                event, Quartz.kCGKeyboardEventAutorepeat
-            )
-            if autorepeat:
-                return event
-
-            if cgevent_matches_hotkey(event, self.toggle_hotkey):
-                self.toggle_visibility(None)
-            elif self._visible and cgevent_matches_hotkey(event, self.check_hotkey):
-                self.check_now(None)
-
-            return event
-
-        tap = Quartz.CGEventTapCreate(
-            Quartz.kCGSessionEventTap,
-            Quartz.kCGHeadInsertEventTap,
-            Quartz.kCGEventTapOptionListenOnly,
-            Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown),
-            tap_callback,
-            None,
+        """Register global hotkeys on X11 via pynput (Wayland uses OS shortcuts)."""
+        is_wayland = (
+            os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+            or bool(os.environ.get("WAYLAND_DISPLAY"))
         )
-        if tap is None:
+        if is_wayland:
+            return
+        check_spec = os.environ.get("HOTKEY_CHECK", "ctrl+alt+q").strip()
+        toggle_spec = os.environ.get("HOTKEY_TOGGLE", "ctrl+alt+h").strip()
+
+        bindings: dict[str, object] = {}
+        check_key = _to_pynput_hotkey(check_spec)
+        toggle_key = _to_pynput_hotkey(toggle_spec)
+        if check_key:
+            bindings[check_key] = lambda: GLib.idle_add(self._hotkey_check)
+        if toggle_key:
+            bindings[toggle_key] = lambda: GLib.idle_add(self.toggle_visibility)
+        if not bindings:
             return
 
-        source = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
-        Quartz.CFRunLoopAddSource(
-            Quartz.CFRunLoopGetMain(), source, Quartz.kCFRunLoopCommonModes
-        )
-        Quartz.CGEventTapEnable(tap, True)
-        self._tap_callback = tap_callback
-        self._event_tap = tap
-        self._runloop_source = source
+        try:
+            from pynput import keyboard
 
-    def _ensure_bar_icon(self) -> None:
-        if self._icon_applied:
-            return
-        status_item = getattr(self._nsapp, "nsstatusitem", None)
-        if status_item is None:
-            return
-        img = AppKit.NSImage.imageWithSystemSymbolName_accessibilityDescription_(
-            "cloud.fill", None
-        )
-        if img is not None:
-            cfg = AppKit.NSImageSymbolConfiguration.configurationWithPointSize_weight_(
-                15.0, AppKit.NSFontWeightRegular
-            )
-            sized = img.imageWithSymbolConfiguration_(cfg) or img
-            sized.setTemplate_(True)
-            status_item.setImage_(sized)
-            button = status_item.button()
-            if button is not None:
-                button.setImagePosition_(AppKit.NSImageLeft)
-        self._icon_applied = True
+            self._hotkey_listener = keyboard.GlobalHotKeys(bindings)
+            self._hotkey_listener.daemon = True
+            self._hotkey_listener.start()
+        except Exception:
+            self._hotkey_listener = None
 
-    def toggle_visibility(self, _) -> None:
+    def _hotkey_check(self) -> bool:
+        if self._visible:
+            self.check_now(None)
+        return False
+
+    def toggle_visibility(self) -> bool:
         self._visible = not self._visible
-        status_item = getattr(self._nsapp, "nsstatusitem", None)
-        if status_item is not None:
-            status_item.setVisible_(self._visible)
+        status = (
+            AppIndicator.IndicatorStatus.ACTIVE
+            if self._visible
+            else AppIndicator.IndicatorStatus.PASSIVE
+        )
+        self.indicator.set_status(status)
+        return False
 
     def _current_materials_dir(self) -> str:
         if MATERIALS_DIR_PATH.exists():
             return MATERIALS_DIR_PATH.read_text(encoding="utf-8").strip()
         return os.environ.get("MATERIALS_DIR", "").strip()
+
+    def _on_preset_toggled(self, widget: Gtk.CheckMenuItem, label: str, value: str) -> None:
+        if self._updating_topic_ui:
+            return
+        if widget.get_active():
+            self.set_topic(label, value)
+        else:
+            self.sync_topic_checkmarks()
+
+    def _on_custom_topic_toggled(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating_topic_ui:
+            return
+        self.set_custom_topic(widget)
 
     def sync_topic_checkmarks(self) -> None:
         current = TOPIC_PATH.read_text(encoding="utf-8").strip() if TOPIC_PATH.exists() else ""
@@ -277,20 +299,24 @@ class QuizMenuBarApp(rumps.App):
             return
         self.last_topic = current
 
-        matched_label = None
-        for label, value in TOPIC_PRESETS:
-            is_active = value == current
-            self.preset_items[label].state = 1 if is_active else 0
-            if is_active:
-                matched_label = label
+        self._updating_topic_ui = True
+        try:
+            matched_label = None
+            for label, value in TOPIC_PRESETS:
+                is_active = value == current
+                self.preset_items[label].set_active(is_active)
+                if is_active:
+                    matched_label = label
 
-        if matched_label:
-            self.custom_topic_item.state = 0
-            self.topic_menu.title = f"Temat: {matched_label}"
-        else:
-            self.custom_topic_item.state = 1
-            short = current[:24] + ("…" if len(current) > 24 else "")
-            self.topic_menu.title = f"Temat: {short}"
+            if matched_label:
+                self.custom_topic_item.set_active(False)
+                self.topic_menu_item.set_label(f"Temat: {matched_label}")
+            else:
+                self.custom_topic_item.set_active(True)
+                short = current[:24] + ("…" if len(current) > 24 else "")
+                self.topic_menu_item.set_label(f"Temat: {short}")
+        finally:
+            self._updating_topic_ui = False
 
     def _refresh_materials_status(self, folder_str: str) -> None:
         if not folder_str:
@@ -313,18 +339,18 @@ class QuizMenuBarApp(rumps.App):
         if current != self.last_materials_dir:
             self.last_materials_dir = current
             if not current:
-                self.materials_menu.title = "Materiały: Brak"
+                self.materials_menu_item.set_label("Materiały: Brak")
             else:
                 folder_name = Path(current).name or current
                 short = folder_name[:22] + ("…" if len(folder_name) > 22 else "")
-                self.materials_menu.title = f"Materiały: {short}"
+                self.materials_menu_item.set_label(f"Materiały: {short}")
             if not self._index_lock.locked():
                 self._refresh_materials_status(current)
         elif current and not self._index_lock.locked() and (self._poll_count % 10 == 0):
             self._refresh_materials_status(current)
 
         if self.materials_status_text is not None:
-            self.materials_status_item.title = self.materials_status_text
+            self.materials_status_item.set_label(self.materials_status_text)
 
     def _index_in_background(self, folder: Path, force_rebuild: bool = False) -> None:
         if not self._index_lock.acquire(blocking=False):
@@ -350,23 +376,44 @@ class QuizMenuBarApp(rumps.App):
 
         def picker_worker() -> None:
             try:
-                proc = subprocess.run(
-                    [
-                        "osascript",
-                        "-e",
-                        "activate",
-                        "-e",
-                        'POSIX path of (choose folder with prompt "Wybierz folder z materiałami (PDF, PPTX, DOC, DOCX, MD, TXT):")',
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    chosen = proc.stdout.strip().rstrip("/")
-                    if chosen:
-                        MATERIALS_DIR_PATH.write_text(chosen, encoding="utf-8")
-                        self.last_materials_dir = None
+                if shutil.which("zenity"):
+                    proc = subprocess.run(
+                        [
+                            "zenity",
+                            "--file-selection",
+                            "--directory",
+                            "--title=Wybierz folder z materiałami (PDF, PPTX, DOC, DOCX, MD, TXT):",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        chosen = proc.stdout.strip().rstrip("/")
+                        if chosen:
+                            MATERIALS_DIR_PATH.write_text(chosen, encoding="utf-8")
+                            self.last_materials_dir = None
+                else:
+                    def _gtk_chooser() -> bool:
+                        dialog = Gtk.FileChooserDialog(
+                            title="Wybierz folder z materiałami",
+                            action=Gtk.FileChooserAction.SELECT_FOLDER,
+                        )
+                        dialog.add_buttons(
+                            Gtk.STOCK_CANCEL,
+                            Gtk.ResponseType.CANCEL,
+                            Gtk.STOCK_OPEN,
+                            Gtk.ResponseType.OK,
+                        )
+                        if dialog.run() == Gtk.ResponseType.OK:
+                            chosen = dialog.get_filename()
+                            if chosen:
+                                MATERIALS_DIR_PATH.write_text(chosen, encoding="utf-8")
+                                self.last_materials_dir = None
+                        dialog.destroy()
+                        return False
+
+                    GLib.idle_add(_gtk_chooser)
             finally:
                 self._dialog_lock.release()
 
@@ -402,55 +449,46 @@ class QuizMenuBarApp(rumps.App):
 
         def prompt_worker() -> None:
             try:
-                proc = subprocess.run(
-                    [
-                        "osascript",
-                        "-e",
-                        "on run argv",
-                        "-e",
-                        "activate",
-                        "-e",
-                        'set res to display dialog (item 1 of argv) default answer (item 2 of argv) with title (item 3 of argv) buttons {"Anuluj", "Zapisz"} default button "Zapisz"',
-                        "-e",
-                        "return text returned of res",
-                        "-e",
-                        "end run",
-                        "Podaj krótki opis tematu (zostaw puste dla trybu Auto):",
-                        current,
-                        "Własny kontekst / przedmiot",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    TOPIC_PATH.write_text(proc.stdout.strip(), encoding="utf-8")
+                if shutil.which("zenity"):
+                    proc = subprocess.run(
+                        [
+                            "zenity",
+                            "--entry",
+                            "--title=Własny kontekst / przedmiot",
+                            "--text=Podaj krótki opis tematu (zostaw puste dla trybu Auto):",
+                            f"--entry-text={current}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        TOPIC_PATH.write_text(proc.stdout.strip(), encoding="utf-8")
+                self.last_topic = None
             finally:
                 self._dialog_lock.release()
 
         threading.Thread(target=prompt_worker, daemon=True).start()
 
-    @rumps.timer(0.2)
-    def poll_state(self, _) -> None:
+    def poll_state(self) -> bool:
         self._poll_count += 1
-        self._ensure_bar_icon()
-        if self._poll_count % 10 == 0 and self._event_tap is None:
-            if Quartz.CGPreflightListenEventAccess():
-                self._attach_event_tap()
         if TRIGGER_PATH.exists():
             TRIGGER_PATH.unlink(missing_ok=True)
             self.check_now(None)
+        if TOGGLE_TRIGGER_PATH.exists():
+            TOGGLE_TRIGGER_PATH.unlink(missing_ok=True)
+            self.toggle_visibility()
         self.sync_topic_checkmarks()
         self.sync_materials_label()
-        if not ANSWER_PATH.exists():
-            return
-        value = ANSWER_PATH.read_text(encoding="utf-8").strip() or "?"
-        if value != self.last_value:
-            self.last_value = value
-            self.full_answer = value
-            self.title = format_bar_title(value)
-            preview = value if len(value) <= 45 else value[:44] + "…"
-            self.full_answer_item.title = f"Odp: {preview}"
+        if ANSWER_PATH.exists():
+            value = ANSWER_PATH.read_text(encoding="utf-8").strip() or "?"
+            if value != self.last_value:
+                self.last_value = value
+                self.full_answer = value
+                self.indicator.set_label(format_bar_title(value), "")
+                preview = value if len(value) <= 45 else value[:44] + "…"
+                self.full_answer_item.set_label(f"Odp: {preview}")
+        return True
 
     def check_now(self, _) -> None:
         subprocess.Popen([sys.executable, str(ASK_SCRIPT)])
@@ -473,54 +511,20 @@ class QuizMenuBarApp(rumps.App):
             msg = LOG_PATH.read_text(encoding="utf-8").strip() or "Brak błędów."
         else:
             msg = "Brak błędów."
-
-        def alert_worker() -> None:
-            subprocess.run(
-                [
-                    "osascript",
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "activate",
-                    "-e",
-                    'display dialog (item 1 of argv) with title (item 2 of argv) buttons {"OK"} default button "OK"',
-                    "-e",
-                    "end run",
-                    msg,
-                    "Quiz Helper — log",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-        threading.Thread(target=alert_worker, daemon=True).start()
+        threading.Thread(
+            target=_show_info_dialog,
+            args=("Quiz Helper — log", msg),
+            daemon=True,
+        ).start()
 
     def show_full_answer(self, _) -> None:
         text = self.full_answer
-        subprocess.run(["pbcopy"], input=text, text=True, check=False)
-
-        def alert_worker() -> None:
-            subprocess.run(
-                [
-                    "osascript",
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "activate",
-                    "-e",
-                    'display dialog (item 1 of argv) with title (item 2 of argv) buttons {"OK"} default button "OK"',
-                    "-e",
-                    "end run",
-                    f"{text}\n\n(Skopiowano do schowka)",
-                    "Pełna odpowiedź",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-        threading.Thread(target=alert_worker, daemon=True).start()
+        _copy_to_clipboard(text)
+        threading.Thread(
+            target=_show_info_dialog,
+            args=("Pełna odpowiedź", f"{text}\n\n(Skopiowano do schowka)"),
+            daemon=True,
+        ).start()
 
 
 def main() -> None:
@@ -528,7 +532,8 @@ def main() -> None:
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     try:
-        QuizMenuBarApp().run()
+        QuizTrayApp()
+        Gtk.main()
     finally:
         PID_PATH.unlink(missing_ok=True)
 
