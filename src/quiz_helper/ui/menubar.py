@@ -13,11 +13,9 @@ import AppKit
 import Quartz
 import rumps
 
-from ask_gemini import ENV_PATH, load_env_file
-from materials_index import get_index_status, sync_index
+from quiz_helper.cli.ask import ENV_PATH, load_env_file
+from quiz_helper.pipeline.index import get_index_status, sync_index
 
-BASE_DIR = Path(__file__).resolve().parent
-ASK_SCRIPT = BASE_DIR / "ask_gemini.py"
 ANSWER_PATH = Path("/tmp/quiz_answer.txt")
 TOPIC_PATH = Path("/tmp/quiz_topic.txt")
 MATERIALS_DIR_PATH = Path("/tmp/quiz_materials_dir.txt")
@@ -453,7 +451,7 @@ class QuizMenuBarApp(rumps.App):
             self.full_answer_item.title = f"Odp: {preview}"
 
     def check_now(self, _) -> None:
-        subprocess.Popen([sys.executable, str(ASK_SCRIPT)])
+        subprocess.Popen([sys.executable, "-m", "quiz_helper.cli.ask"])
 
     def clear_answer(self, _) -> None:
         check_pid = Path("/tmp/quiz_check.pid")

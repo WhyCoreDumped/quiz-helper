@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quiz-helper"
+version = "0.2.0"
+description = "macOS menu bar quiz helper with local Markdown/SQLite FTS5 course material search"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "markitdown>=0.1.0",
+    "pillow>=10.0.0",
+    "pymupdf>=1.24.0",
+    "pymupdf4llm>=0.0.17",
+    "python-pptx>=1.0.0",
+    "rapidocr-onnxruntime>=1.4.0; sys_platform != 'darwin'",
+    "rumps>=0.4.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Vision>=10.0; sys_platform == 'darwin'",
+]
+
+[project.scripts]
+quiz-check = "quiz_helper.cli.ask:main"
+quiz-prepare = "quiz_helper.cli.prepare:main"
+quiz-models = "quiz_helper.cli.models:main"
+quiz-menubar = "quiz_helper.ui.menubar:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quiz_helper"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

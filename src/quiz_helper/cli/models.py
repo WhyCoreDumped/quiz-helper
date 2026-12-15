@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 
-from ask_gemini import ENV_PATH, load_env_file, resolve_agy_bin
+from quiz_helper.cli.ask import ENV_PATH, load_env_file, resolve_agy_bin
 
 
 def main() -> int:

@@ -6,14 +6,16 @@ import hashlib
 import re
 import shutil
 import sqlite3
-import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-CACHE_DIR = BASE_DIR / ".cache"
-SUPPORTED_EXTS = {".pdf", ".pptx", ".md", ".txt", ".doc", ".docx"}
+from quiz_helper.config import CACHE_DIR
+from quiz_helper.pipeline.markdown import extract_and_chunk_file
+
+SUPPORTED_EXTS = {".pdf", ".pptx", ".md", ".txt", ".doc", ".docx", ".xlsx", ".html", ".htm"}
+SCHEMA_VERSION = 2
 
 STOPWORDS = {
     "aby", "ale", "albo", "ani", "bez", "będzie", "być", "co", "czy", "dla",
@@ -86,137 +88,11 @@ def _run_vision_ocr(handler) -> str:
     return "\n".join(lines).strip()
 
 
-def _split_long_text(text: str, max_chars: int = 1600, overlap: int = 150) -> list[str]:
-    clean = re.sub(r"\n{3,}", "\n\n", text.strip())
-    if not clean:
-        return []
-    if len(clean) <= max_chars:
-        return [clean]
-
-    chunks: list[str] = []
-    start = 0
-    while start < len(clean):
-        end = min(len(clean), start + max_chars)
-        if end < len(clean):
-            break_pos = clean.rfind("\n", start + max_chars // 2, end)
-            if break_pos > start:
-                end = break_pos
-        chunk = clean[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-        if end >= len(clean):
-            break
-        start = max(start + 1, end - overlap)
-    return chunks
-
-
-def _extract_pdf_chunks(path: Path, rel_path: str) -> list[tuple[int | None, str, str]]:
-    import pymupdf
-
-    results: list[tuple[int | None, str, str]] = []
-    with pymupdf.open(path) as doc:
-        for idx, page in enumerate(doc, start=1):
-            text = page.get_text("text").strip()
-            if len(text) < 20 and page.get_images():
-                try:
-                    pix = page.get_pixmap(dpi=150)
-                    text = ocr_image_bytes(pix.tobytes("png"))
-                except Exception:
-                    pass
-            if not text:
-                continue
-            parts = _split_long_text(text)
-            for p_idx, part in enumerate(parts, start=1):
-                suffix = f", cz. {p_idx}" if len(parts) > 1 else ""
-                results.append((idx, f"{rel_path} (str. {idx}{suffix})", part))
-    return results
-
-
-def _iter_shape_text(shape) -> list[str]:
-    lines: list[str] = []
-    if getattr(shape, "has_text_frame", False):
-        txt = shape.text_frame.text.strip()
-        if txt:
-            lines.append(txt)
-    if getattr(shape, "has_table", False):
-        for row in shape.table.rows:
-            row_txt = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
-            if row_txt:
-                lines.append(row_txt)
-    if hasattr(shape, "shapes"):
-        for sub in shape.shapes:
-            lines.extend(_iter_shape_text(sub))
-    return lines
-
-
-def _extract_pptx_chunks(path: Path, rel_path: str) -> list[tuple[int | None, str, str]]:
-    from pptx import Presentation
-
-    results: list[tuple[int | None, str, str]] = []
-    prs = Presentation(str(path))
-    for idx, slide in enumerate(prs.slides, start=1):
-        lines: list[str] = []
-        for shape in slide.shapes:
-            lines.extend(_iter_shape_text(shape))
-        if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
-            notes = slide.notes_slide.notes_text_frame.text.strip()
-            if notes:
-                lines.append(f"[Notatki] {notes}")
-        text = "\n".join(lines).strip()
-        if not text:
-            continue
-        parts = _split_long_text(text)
-        for p_idx, part in enumerate(parts, start=1):
-            suffix = f", cz. {p_idx}" if len(parts) > 1 else ""
-            results.append((idx, f"{rel_path} (slajd {idx}{suffix})", part))
-    return results
-
-
-def _extract_doc_chunks(path: Path, rel_path: str) -> list[tuple[int | None, str, str]]:
-    textutil_bin = shutil.which("textutil") or "/usr/bin/textutil"
-    if not Path(textutil_bin).exists():
-        return []
-    proc = subprocess.run(
-        [textutil_bin, "-convert", "txt", "-stdout", str(path)],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=False,
-    )
-    if proc.returncode != 0:
-        return []
-    raw = proc.stdout.strip()
-    if not raw:
-        return []
-    parts = _split_long_text(raw)
-    if len(parts) == 1:
-        return [(None, rel_path, parts[0])]
-    return [(None, f"{rel_path} (cz. {idx})", part) for idx, part in enumerate(parts, start=1)]
-
-
-def _extract_text_chunks(path: Path, rel_path: str) -> list[tuple[int | None, str, str]]:
-    raw = path.read_text(encoding="utf-8", errors="replace").strip()
-    if not raw:
-        return []
-    parts = _split_long_text(raw)
-    if len(parts) == 1:
-        return [(None, rel_path, parts[0])]
-    return [(None, f"{rel_path} (cz. {idx})", part) for idx, part in enumerate(parts, start=1)]
-
-
 def extract_file_chunks(path: Path, root_dir: Path) -> list[tuple[int | None, str, str]]:
-    """Extract (page_or_slide_num, source_label, text) chunks from a supported document."""
-    rel_path = str(path.relative_to(root_dir))
-    ext = path.suffix.lower()
-    if ext == ".pdf":
-        return _extract_pdf_chunks(path, rel_path)
-    if ext == ".pptx":
-        return _extract_pptx_chunks(path, rel_path)
-    if ext in {".doc", ".docx"}:
-        return _extract_doc_chunks(path, rel_path)
-    if ext in {".md", ".txt"}:
-        return _extract_text_chunks(path, rel_path)
-    return []
+    """Extract (page_or_slide_num, source_label, text) chunks via unified Markdown pipeline."""
+    ocr_fn = ocr_image_bytes if sys.platform == "darwin" else None
+    chunks = extract_and_chunk_file(path, root_dir, ocr_fn=ocr_fn)
+    return [(c.page_num, c.source_label, c.content) for c in chunks]
 
 
 def _dir_digest(root_dir: Path) -> str:
@@ -250,6 +126,9 @@ def _write_markdown_mirror(
 
 
 def _has_current_schema(conn: sqlite3.Connection) -> bool:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version != SCHEMA_VERSION:
+        return False
     cols = {row[1] for row in conn.execute("PRAGMA table_info(chunks)")}
     return "page_num" in cols
 
@@ -258,7 +137,7 @@ def _init_db(conn: sqlite3.Connection) -> None:
     existing_tables = {
         row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
-    if "chunks" in existing_tables and not _has_current_schema(conn):
+    if existing_tables and not _has_current_schema(conn):
         conn.execute("DROP TABLE IF EXISTS chunks_fts")
         conn.execute("DROP TABLE IF EXISTS chunks")
         conn.execute("DROP TABLE IF EXISTS files")
@@ -280,6 +159,7 @@ def _init_db(conn: sqlite3.Connection) -> None:
         "source_label, content, tokenize='unicode61 remove_diacritics 2')"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)")
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def _scan_supported_files(root: Path) -> dict[str, tuple[int, int]]:

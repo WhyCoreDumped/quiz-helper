@@ -15,4 +15,4 @@ if [[ -f "$PID_FILE" ]]; then
   fi
 fi
 
-exec "$SCRIPT_DIR/.venv/bin/python" "$SCRIPT_DIR/ask_gemini.py"
+exec "$SCRIPT_DIR/.venv/bin/python" -m quiz_helper.cli.ask

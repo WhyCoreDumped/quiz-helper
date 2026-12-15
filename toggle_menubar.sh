@@ -12,7 +12,7 @@ if [[ -f "$PID_FILE" ]]; then
   fi
 fi
 
-if [[ "$is_running" -eq 0 ]] && pgrep -f "$SCRIPT_DIR/menubar_app.py" >/dev/null 2>&1; then
+if [[ "$is_running" -eq 0 ]] && pgrep -f "quiz_helper.ui.menubar" >/dev/null 2>&1; then
   is_running=1
 fi
 

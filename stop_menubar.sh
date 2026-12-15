@@ -11,5 +11,5 @@ if [[ -f "$PID_FILE" ]]; then
   fi
   rm -f "$PID_FILE"
 fi
-pkill -9 -f "$SCRIPT_DIR/menubar_app.py" 2>/dev/null || true
+pkill -9 -f "quiz_helper.ui.menubar" 2>/dev/null || true
 echo "Widget zatrzymany."

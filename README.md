@@ -74,7 +74,7 @@ Folder z materiałami (`.pdf`, `.pptx`, `.doc`, `.docx`, `.md`, `.txt`) możesz 
 
 ### Sprawdzenie modeli i limitów subskrypcji
 ```zsh
-./.venv/bin/python list_models.py
+uv run quiz-models
 ```
 
 ---
@@ -96,9 +96,12 @@ Wszystkie opcje są opisane w [`.env.example`](.env.example):
 ---
 
 ## Struktura projektu
-- [`menubar_app.py`](menubar_app.py) — aplikacja paska menu (`rumps`) i obsługa globalnych skrótów (`Quartz CGEventTap`)
-- [`ask_gemini.py`](ask_gemini.py) — zrzut ekranu, wyszukiwanie w materiałach i wywołanie `agy -p`
-- [`materials_index.py`](materials_index.py) — ekstrakcja tekstu (`.pdf`, `.pptx`, `.doc`, `.docx`, `.md`, `.txt`), Apple Vision OCR, indeks SQLite FTS5 i renderowanie stron PDF
-- [`prepare_materials.py`](prepare_materials.py) / [`prepare_materials.sh`](prepare_materials.sh) — osobne przygotowanie i konwersja materiałów z CLI
-- [`list_models.py`](list_models.py) — podgląd dostępnych modeli i użycia subskrypcji (`agy models`, `agy usage`)
+- [`src/quiz_helper/config.py`](src/quiz_helper/config.py) — wspólne ścieżki projektu (`.env`, `.cache/`)
+- [`src/quiz_helper/pipeline/markdown.py`](src/quiz_helper/pipeline/markdown.py) — zunifikowana konwersja do Markdown, usuwanie boilerplate'u/szumu i chunking świadomy składni, tabel i spójności leksykalnej
+- [`src/quiz_helper/pipeline/index.py`](src/quiz_helper/pipeline/index.py) — Apple Vision OCR / RapidOCR, indeks SQLite FTS5 i renderowanie stron PDF
+- [`src/quiz_helper/cli/ask.py`](src/quiz_helper/cli/ask.py) — zrzut ekranu, wyszukiwanie w materiałach i wywołanie `agy -p` (`quiz-check`)
+- [`src/quiz_helper/cli/prepare.py`](src/quiz_helper/cli/prepare.py) / [`prepare_materials.sh`](prepare_materials.sh) — osobne przygotowanie i konwersja materiałów z CLI (`quiz-prepare`)
+- [`src/quiz_helper/cli/models.py`](src/quiz_helper/cli/models.py) — podgląd dostępnych modeli i użycia subskrypcji (`quiz-models`)
+- [`src/quiz_helper/ui/menubar.py`](src/quiz_helper/ui/menubar.py) — aplikacja paska menu (`rumps`) i obsługa globalnych skrótów (`Quartz CGEventTap`, `quiz-menubar`)
+- [`docs/architecture-decisions.md`](docs/architecture-decisions.md) — decyzje architektoniczne (ADR) poparte testami na rzeczywistych danych
 - [`run_check.sh`](run_check.sh), [`start_menubar.sh`](start_menubar.sh), [`stop_menubar.sh`](stop_menubar.sh), [`toggle_menubar.sh`](toggle_menubar.sh) — skrypty pomocnicze

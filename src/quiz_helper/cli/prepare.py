@@ -7,8 +7,8 @@ import sys
 import time
 from pathlib import Path
 
-from ask_gemini import ENV_PATH, MATERIALS_DIR_PATH, load_env_file, resolve_materials_dir
-from materials_index import extracted_dir_for_dir, sync_index
+from quiz_helper.cli.ask import ENV_PATH, MATERIALS_DIR_PATH, load_env_file, resolve_materials_dir
+from quiz_helper.pipeline.index import extracted_dir_for_dir, sync_index
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

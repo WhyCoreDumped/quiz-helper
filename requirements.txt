@@ -1,7 +1,0 @@
-rumps>=0.4.0
-pillow>=10.0.0
-pymupdf>=1.24.0
-python-pptx>=1.0.0
-pyobjc-framework-Cocoa>=10.0
-pyobjc-framework-Quartz>=10.0
-pyobjc-framework-Vision>=10.0

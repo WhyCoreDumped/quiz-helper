@@ -11,10 +11,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from materials_index import ocr_image_path, render_pdf_hit_images, search_materials
+from quiz_helper.config import ENV_PATH
+from quiz_helper.pipeline.index import ocr_image_path, render_pdf_hit_images, search_materials
 
-BASE_DIR = Path(__file__).resolve().parent
-ENV_PATH = BASE_DIR / ".env"
 SHOT_PATH = Path("/tmp/quiz_shot.jpg")
 ANSWER_PATH = Path("/tmp/quiz_answer.txt")
 TOPIC_PATH = Path("/tmp/quiz_topic.txt")
