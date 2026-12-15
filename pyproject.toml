@@ -32,6 +32,12 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[project.optional-dependencies]
+semantic = [
+    "fastembed>=0.6.0",
+    "numpy>=1.26.0",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/quiz_helper"]
 

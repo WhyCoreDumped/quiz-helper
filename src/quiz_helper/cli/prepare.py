@@ -8,7 +8,8 @@ import time
 from pathlib import Path
 
 from quiz_helper.cli.ask import ENV_PATH, MATERIALS_DIR_PATH, load_env_file, resolve_materials_dir
-from quiz_helper.pipeline.index import extracted_dir_for_dir, sync_index
+from quiz_helper.config import SEARCH_MODES, get_search_mode
+from quiz_helper.pipeline.index import extracted_dir_for_dir, sync_index, vectors_path_for_db
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -24,6 +25,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--rebuild",
         action="store_true",
         help="Wymuś ponowne przetworzenie wszystkich plików od zera.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=SEARCH_MODES,
+        default=None,
+        help="Profil wyszukiwania: fast (FTS5), balanced (FTS5 + fallback), best (hybryda).",
     )
     return parser.parse_args(argv)
 
@@ -47,7 +54,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-    print(f"Przygotowanie materiałów z: {target}")
+    mode = get_search_mode(args.mode)
+    build_vectors = mode in ("balanced", "best")
+    print(f"Przygotowanie materiałów z: {target} (tryb: {mode})")
     t0 = time.perf_counter()
 
     def on_progress(idx: int, total: int, path: Path) -> None:
@@ -57,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
         target,
         force_rebuild=args.rebuild,
         on_progress=on_progress,
+        build_vectors=build_vectors,
     )
     elapsed = time.perf_counter() - t0
     md_dir = extracted_dir_for_dir(target)
@@ -66,6 +76,9 @@ def main(argv: list[str] | None = None) -> int:
         f"(zaktualizowano: {stats.updated_files}) | fragmentów: {stats.total_chunks}"
     )
     print(f"Indeks SQLite: {db_path}")
+    vecs_path = vectors_path_for_db(db_path)
+    if build_vectors and vecs_path.exists():
+        print(f"Indeks wektorowy: {vecs_path}")
     print(f"Czyste pliki Markdown: {md_dir}")
     return 0
 

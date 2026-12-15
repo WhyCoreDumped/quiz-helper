@@ -7,15 +7,16 @@ import re
 import shutil
 import sqlite3
 import sys
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from quiz_helper.config import CACHE_DIR
+from quiz_helper.config import CACHE_DIR, get_search_mode, get_semantic_model
 from quiz_helper.pipeline.markdown import extract_and_chunk_file
 
 SUPPORTED_EXTS = {".pdf", ".pptx", ".md", ".txt", ".doc", ".docx", ".xlsx", ".html", ".htm"}
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 STOPWORDS = {
     "aby", "ale", "albo", "ani", "bez", "będzie", "być", "co", "czy", "dla",
@@ -134,6 +135,8 @@ def _has_current_schema(conn: sqlite3.Connection) -> bool:
 
 
 def _init_db(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     existing_tables = {
         row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
@@ -156,10 +159,17 @@ def _init_db(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
-        "source_label, content, tokenize='unicode61 remove_diacritics 2')"
+        "source_label, content, tokenize='unicode61 remove_diacritics 2', prefix='2 3')"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def fold_polish(text: str) -> str:
+    """Fold Polish ł/Ł and strip combining diacritics for consistent FTS5 matching."""
+    text = text.replace("ł", "l").replace("Ł", "L")
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
 
 
 def _scan_supported_files(root: Path) -> dict[str, tuple[int, int]]:
@@ -205,10 +215,90 @@ def get_index_status(root_dir: Path) -> IndexStats | None:
     )
 
 
+def vectors_path_for_db(db_path: Path) -> Path:
+    """Return path to the companion dense vector cache for a SQLite index."""
+    return db_path.with_suffix(".vecs.npz")
+
+
+def _compute_corpus_signature(conn: sqlite3.Connection) -> str:
+    count, max_id = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM chunks").fetchone()
+    return f"{count}:{max_id}"
+
+
+_EMBEDDING_CACHE: dict[str, object] = {}
+
+
+def _get_embedder(model_name: str):
+    embedder = _EMBEDDING_CACHE.get(model_name)
+    if embedder is None:
+        from fastembed import TextEmbedding
+
+        embedder = TextEmbedding(model_name)
+        _EMBEDDING_CACHE[model_name] = embedder
+    return embedder
+
+
+def build_semantic_index(
+    db_path: Path,
+    model_name: str | None = None,
+    force_rebuild: bool = False,
+) -> Path | None:
+    """Encode chunks stored in SQLite into a normalized float32 .vecs.npz matrix."""
+    resolved_model = model_name or get_semantic_model()
+    vecs_path = vectors_path_for_db(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        signature = _compute_corpus_signature(conn)
+        if not force_rebuild and vecs_path.exists():
+            try:
+                import numpy as np
+
+                with np.load(vecs_path, allow_pickle=False) as data:
+                    if str(data["signature"].item()) == signature and str(data["model"].item()) == resolved_model:
+                        return vecs_path
+            except Exception:
+                pass
+
+        rows = conn.execute("SELECT id, source_label, content FROM chunks ORDER BY id").fetchall()
+
+    if not rows:
+        vecs_path.unlink(missing_ok=True)
+        return None
+
+    try:
+        import numpy as np
+
+        embedder = _get_embedder(resolved_model)
+    except ImportError:
+        print(
+            "Ostrzeżenie: brak pakietu 'fastembed' (zainstaluj: uv sync --extra semantic); używam trybu fast.",
+            file=sys.stderr,
+        )
+        return None
+
+    chunk_ids = np.array([row[0] for row in rows], dtype=np.int64)
+    texts = [f"{row[1]}\n{row[2]}" for row in rows]
+    vecs = np.array(list(embedder.embed(texts, batch_size=32)), dtype=np.float32)
+    norms = np.clip(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12, None)
+    vecs = vecs / norms
+
+    tmp_path = vecs_path.with_suffix(".tmp.npz")
+    np.savez(
+        tmp_path,
+        vecs=vecs,
+        chunk_ids=chunk_ids,
+        signature=np.array(signature),
+        model=np.array(resolved_model),
+    )
+    tmp_path.replace(vecs_path)
+    return vecs_path
+
+
 def sync_index(
     root_dir: Path,
     force_rebuild: bool = False,
     on_progress: Callable[[int, int, Path], None] | None = None,
+    build_vectors: bool = False,
 ) -> tuple[Path, IndexStats]:
     """Incrementally convert supported files into clean Markdown mirrors and SQLite FTS5."""
     root = root_dir.expanduser().resolve()
@@ -219,6 +309,7 @@ def sync_index(
     extracted_root = extracted_dir_for_dir(root)
     if force_rebuild:
         db_path.unlink(missing_ok=True)
+        vectors_path_for_db(db_path).unlink(missing_ok=True)
         shutil.rmtree(extracted_root, ignore_errors=True)
 
     current_files = _scan_supported_files(root)
@@ -265,7 +356,7 @@ def sync_index(
                 )
                 conn.execute(
                     "INSERT INTO chunks_fts (rowid, source_label, content) VALUES (?, ?, ?)",
-                    (cur.lastrowid, source_label, content),
+                    (cur.lastrowid, fold_polish(source_label), fold_polish(content)),
                 )
             conn.execute(
                 "INSERT OR REPLACE INTO files (path, mtime_ns, size) VALUES (?, ?, ?)",
@@ -275,6 +366,9 @@ def sync_index(
 
         total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         conn.commit()
+
+    if build_vectors and total_chunks > 0:
+        build_semantic_index(db_path, force_rebuild=force_rebuild)
 
     return db_path, IndexStats(
         total_files=len(current_files),
@@ -291,29 +385,137 @@ def _delete_file_rows(conn: sqlite3.Connection, path_str: str) -> None:
     conn.execute("DELETE FROM files WHERE path = ?", (path_str,))
 
 
-def build_fts_query(query_text: str) -> str:
-    """Turn OCR text into a forgiving FTS5 OR query with Polish stem prefixes."""
-    raw_tokens = re.findall(r"[0-9A-Za-zÀ-ÖØ-öø-ÿĄĆĘŁŃÓŚŹŻąćęłńóśźż_]+", query_text)
-    terms: list[str] = []
-    seen: set[str] = set()
+_FOLDED_STOPWORDS = {fold_polish(w).lower() for w in STOPWORDS}
+
+
+def build_fts_queries(query_text: str, max_terms: int = 24) -> tuple[str, str]:
+    """Turn OCR text into tiered (AND, OR) FTS5 queries with Polish folding and no 1-char wildcards."""
+    folded = fold_polish(query_text).lower()
+    raw_tokens = re.findall(r"[0-9a-z_]+", folded)
+    clean_tokens: list[str] = []
+    seen_tok: set[str] = set()
 
     for tok in raw_tokens:
-        low = tok.lower()
-        if len(low) < 3 and not tok.isupper():
+        if len(tok) < 3 or tok in _FOLDED_STOPWORDS or tok in seen_tok:
             continue
-        if low in STOPWORDS:
-            continue
-        candidates = [f"{low}*"]
-        if len(low) >= 6:
-            candidates.append(f"{low[:-2]}*")
+        seen_tok.add(tok)
+        clean_tokens.append(tok)
+
+    if not clean_tokens:
+        return "", ""
+
+    terms: list[str] = []
+    seen_terms: set[str] = set()
+    for tok in clean_tokens:
+        candidates = [f'"{tok}"']
+        if len(tok) >= 6:
+            candidates.append(f"{tok[:-2]}*")
         for cand in candidates:
-            if cand not in seen:
-                seen.add(cand)
+            if cand not in seen_terms:
+                seen_terms.add(cand)
                 terms.append(cand)
-        if len(terms) >= 24:
+            if len(terms) >= max_terms:
+                break
+        if len(terms) >= max_terms:
             break
 
-    return " OR ".join(terms)
+    top_distinctive = sorted(clean_tokens, key=lambda t: (-len(t), clean_tokens.index(t)))[:5]
+    and_terms = [f"{t[:-2]}*" if len(t) >= 6 else f'"{t}"' for t in top_distinctive]
+    and_query = " AND ".join(and_terms) if len(and_terms) >= 2 else ""
+    or_query = " OR ".join(terms)
+    return and_query, or_query
+
+
+def build_fts_query(query_text: str) -> str:
+    """Turn OCR text into a forgiving FTS5 OR query with Polish stem prefixes."""
+    _, or_query = build_fts_queries(query_text)
+    return or_query
+
+
+def _run_fts_ranked_ids(
+    conn: sqlite3.Connection,
+    query_text: str,
+    limit: int,
+) -> list[tuple[int, float]]:
+    and_query, or_query = build_fts_queries(query_text)
+    if not or_query:
+        return []
+
+    rows: list[tuple[int, float]] = []
+    if and_query:
+        rows = conn.execute(
+            """
+            SELECT c.id, bm25(chunks_fts, 0.2, 1.0) AS rank
+            FROM chunks_fts
+            JOIN chunks c ON c.id = chunks_fts.rowid
+            WHERE chunks_fts MATCH ?
+            ORDER BY rank
+            LIMIT ?
+            """,
+            (and_query, limit),
+        ).fetchall()
+
+    if len(rows) < min(3, limit):
+        or_rows = conn.execute(
+            """
+            SELECT c.id, bm25(chunks_fts, 0.2, 1.0) AS rank
+            FROM chunks_fts
+            JOIN chunks c ON c.id = chunks_fts.rowid
+            WHERE chunks_fts MATCH ?
+            ORDER BY rank
+            LIMIT ?
+            """,
+            (or_query, limit),
+        ).fetchall()
+        seen_ids = {r[0] for r in rows}
+        for rid, rank in or_rows:
+            if rid not in seen_ids:
+                rows.append((rid, rank))
+                seen_ids.add(rid)
+            if len(rows) >= limit:
+                break
+
+    return rows[:limit]
+
+
+def _run_semantic_ranked_ids(
+    db_path: Path,
+    query_text: str,
+    limit: int,
+) -> list[tuple[int, float]]:
+    vecs_path = build_semantic_index(db_path)
+    if vecs_path is None or not vecs_path.exists():
+        return []
+
+    try:
+        import numpy as np
+
+        resolved_model = get_semantic_model()
+        embedder = _get_embedder(resolved_model)
+        with np.load(vecs_path, allow_pickle=False) as data:
+            vecs = data["vecs"]
+            chunk_ids = data["chunk_ids"]
+        qv = np.array(list(embedder.embed([query_text])), dtype=np.float32)[0]
+        qv = qv / max(float(np.linalg.norm(qv)), 1e-12)
+        sims = vecs @ qv
+        top_k = min(limit, len(chunk_ids))
+        top_idx = np.argsort(-sims)[:top_k]
+        return [(int(chunk_ids[i]), float(sims[i])) for i in top_idx]
+    except Exception as exc:
+        print(f"Ostrzeżenie: błąd wyszukiwania semantycznego ({exc}); używam FTS5.", file=sys.stderr)
+        return []
+
+
+def _weighted_rrf_ids(
+    ranked_lists: list[tuple[list[int], float]],
+    limit: int,
+    k: int = 60,
+) -> list[tuple[int, float]]:
+    scores: dict[int, float] = {}
+    for doc_ids, weight in ranked_lists:
+        for rank, doc_id in enumerate(doc_ids, start=1):
+            scores[doc_id] = scores.get(doc_id, 0.0) + weight / (k + rank)
+    return sorted(scores.items(), key=lambda item: -item[1])[:limit]
 
 
 def search_materials(
@@ -321,30 +523,64 @@ def search_materials(
     query_text: str,
     limit: int = 6,
     max_total_chars: int = 6000,
+    *,
+    auto_sync: bool = False,
+    mode: str | None = None,
 ) -> list[MaterialHit]:
-    """Ensure index is fresh and return top matching material excerpts."""
-    db_path, _ = sync_index(root_dir)
-    fts_query = build_fts_query(query_text)
-    if not fts_query:
-        return []
+    """Search indexed course materials using 'fast', 'balanced', or 'best' retrieval profile."""
+    resolved_mode = get_search_mode(mode)
+    root = root_dir.expanduser().resolve()
+    db_path = db_path_for_dir(root)
+
+    needs_build = auto_sync or not db_path.exists()
+    if not needs_build:
+        with sqlite3.connect(db_path) as conn:
+            needs_build = not _has_current_schema(conn)
+
+    if needs_build:
+        db_path, _ = sync_index(root, build_vectors=(resolved_mode in ("balanced", "best")))
+
+    candidate_k = max(limit * 4, 24)
+    with sqlite3.connect(db_path) as conn:
+        fts_scored = _run_fts_ranked_ids(conn, query_text, candidate_k)
+
+        if resolved_mode == "fast":
+            final_scored = fts_scored[:limit]
+        elif resolved_mode == "balanced" and len(fts_scored) >= min(3, limit):
+            final_scored = fts_scored[:limit]
+        else:
+            sem_scored = _run_semantic_ranked_ids(db_path, query_text, candidate_k)
+            if not sem_scored:
+                final_scored = fts_scored[:limit]
+            elif not fts_scored:
+                final_scored = sem_scored[:limit]
+            else:
+                fts_w, sem_w = (0.65, 0.35) if resolved_mode == "best" else (0.55, 0.45)
+                final_scored = _weighted_rrf_ids(
+                    [([r[0] for r in fts_scored], fts_w), ([r[0] for r in sem_scored], sem_w)],
+                    limit=limit,
+                )
+
+        if not final_scored:
+            return []
+
+        id_list = [cid for cid, _ in final_scored]
+        placeholders = ",".join("?" for _ in id_list)
+        chunk_map = {
+            row[0]: row[1:]
+            for row in conn.execute(
+                f"SELECT id, path, page_num, source_label, content FROM chunks WHERE id IN ({placeholders})",
+                id_list,
+            ).fetchall()
+        }
 
     hits: list[MaterialHit] = []
     total_chars = 0
-
-    with sqlite3.connect(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT c.path, c.page_num, c.source_label, c.content, bm25(chunks_fts) AS rank
-            FROM chunks_fts
-            JOIN chunks c ON c.id = chunks_fts.rowid
-            WHERE chunks_fts MATCH ?
-            ORDER BY rank
-            LIMIT ?
-            """,
-            (fts_query, limit),
-        ).fetchall()
-
-    for path_str, page_num, source_label, content, rank in rows:
+    for cid, score in final_scored:
+        row = chunk_map.get(cid)
+        if row is None:
+            continue
+        path_str, page_num, source_label, content = row
         if total_chars + len(content) > max_total_chars and hits:
             break
         hits.append(
@@ -353,7 +589,7 @@ def search_materials(
                 page_num=page_num,
                 source_label=source_label,
                 content=content,
-                score=float(rank),
+                score=float(score),
             )
         )
         total_chars += len(content)
@@ -385,7 +621,7 @@ def render_pdf_hit_images(
         try:
             with pymupdf.open(hit.file_path) as doc:
                 page = doc[hit.page_num - 1]
-                has_visuals = len(page.get_images()) > 0 or len(page.get_drawings()) > 5
+                has_visuals = len(page.get_images()) > 0 or len(page.get_drawings()) > 15
                 if not has_visuals:
                     continue
                 out_path = out_dir / f"quiz_ref_{len(rendered) + 1}.jpg"

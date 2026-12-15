@@ -14,7 +14,13 @@ import Quartz
 import rumps
 
 from quiz_helper.cli.ask import ENV_PATH, load_env_file
-from quiz_helper.pipeline.index import get_index_status, sync_index
+from quiz_helper.config import SEARCH_MODE_PATH, get_search_mode
+from quiz_helper.pipeline.index import (
+    build_semantic_index,
+    db_path_for_dir,
+    get_index_status,
+    sync_index,
+)
 
 ANSWER_PATH = Path("/tmp/quiz_answer.txt")
 TOPIC_PATH = Path("/tmp/quiz_topic.txt")
@@ -26,6 +32,11 @@ PID_PATH = Path("/tmp/quiz_menubar.pid")
 MAX_TITLE_LEN = 12
 TOPIC_PRESETS: list[tuple[str, str]] = [
     ("Auto (dowolny)", ""),
+]
+SEARCH_MODE_OPTIONS: list[tuple[str, str]] = [
+    ("fast", "fast (FTS5 — najszybszy)"),
+    ("balanced", "balanced (FTS5 + fallback AI)"),
+    ("best", "best (Hybryda FTS5 + AI)"),
 ]
 
 MODIFIER_MASK = (
@@ -121,6 +132,7 @@ class QuizMenuBarApp(rumps.App):
         self.last_value: str | None = None
         self.last_topic: str | None = None
         self.last_materials_dir: str | None = None
+        self.last_search_mode: str | None = None
         self.materials_status_text: str | None = None
         self._poll_count: int = 0
         self.full_answer: str = "?"
@@ -155,9 +167,21 @@ class QuizMenuBarApp(rumps.App):
         self.topic_menu.add(rumps.separator)
         self.topic_menu.add(self.custom_topic_item)
 
+        self.search_mode_menu = rumps.MenuItem("Tryb szukania: fast")
+        self.search_mode_items: dict[str, rumps.MenuItem] = {}
+        for mode_key, mode_label in SEARCH_MODE_OPTIONS:
+            item = rumps.MenuItem(
+                mode_label,
+                callback=lambda sender, m=mode_key: self.set_search_mode(m),
+            )
+            self.search_mode_items[mode_key] = item
+            self.search_mode_menu.add(item)
+
         self.materials_menu = rumps.MenuItem("Materiały: Brak")
         self.materials_status_item = rumps.MenuItem("Brak wybranego folderu")
         self.materials_menu.add(self.materials_status_item)
+        self.materials_menu.add(rumps.separator)
+        self.materials_menu.add(self.search_mode_menu)
         self.materials_menu.add(rumps.separator)
         self.materials_menu.add(rumps.MenuItem("Wybierz folder...", callback=self.choose_materials_dir))
         self.materials_menu.add(rumps.MenuItem("Przygotuj materiały", callback=self.prepare_materials))
@@ -165,6 +189,7 @@ class QuizMenuBarApp(rumps.App):
         self.materials_menu.add(rumps.MenuItem("Wyczyść materiały", callback=self.clear_materials_dir))
 
         self.sync_topic_checkmarks()
+        self.sync_search_mode_checkmarks()
         self.sync_materials_label()
 
         self.menu = [
@@ -290,6 +315,53 @@ class QuizMenuBarApp(rumps.App):
             short = current[:24] + ("…" if len(current) > 24 else "")
             self.topic_menu.title = f"Temat: {short}"
 
+    def sync_search_mode_checkmarks(self) -> None:
+        current = get_search_mode()
+        if current == self.last_search_mode:
+            return
+        self.last_search_mode = current
+        for mode_key, item in self.search_mode_items.items():
+            item.state = 1 if mode_key == current else 0
+        self.search_mode_menu.title = f"Tryb szukania: {current}"
+
+    def set_search_mode(self, mode: str) -> None:
+        SEARCH_MODE_PATH.write_text(mode, encoding="utf-8")
+        os.environ["QUIZ_SEARCH_MODE"] = mode
+        self.sync_search_mode_checkmarks()
+
+        if mode in ("balanced", "best"):
+            folder_str = self._current_materials_dir()
+            if folder_str:
+                folder = Path(folder_str).expanduser()
+                if folder.is_dir():
+                    db_path = db_path_for_dir(folder.resolve())
+                    if db_path.exists():
+                        self._warm_semantic_in_background(db_path, folder)
+
+    def _warm_semantic_in_background(self, db_path: Path, folder: Path) -> None:
+        if not self._index_lock.acquire(blocking=False):
+            return
+        self.materials_status_text = "Przygotowuję wektory AI…"
+
+        def worker() -> None:
+            try:
+                vecs = build_semantic_index(db_path)
+                stats = get_index_status(folder)
+                if vecs is None:
+                    self.materials_status_text = "Brak fastembed — używam fast"
+                elif stats is not None:
+                    self.materials_status_text = (
+                        f"Gotowe: {stats.total_files} plików | {stats.total_chunks} fragm."
+                    )
+                else:
+                    self.materials_status_text = "Wektory AI gotowe"
+            except Exception as exc:
+                self.materials_status_text = f"Błąd wektorów: {exc}"
+            finally:
+                self._index_lock.release()
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _refresh_materials_status(self, folder_str: str) -> None:
         if not folder_str:
             self.materials_status_text = "Brak wybranego folderu"
@@ -298,13 +370,23 @@ class QuizMenuBarApp(rumps.App):
         if not folder.is_dir():
             self.materials_status_text = "Folder nie istnieje"
             return
-        stats = get_index_status(folder)
-        if stats is None:
-            self.materials_status_text = "Nieprzygotowane (kliknij Przygotuj)"
-        else:
-            self.materials_status_text = (
-                f"Gotowe: {stats.total_files} plików | {stats.total_chunks} fragm."
-            )
+        if getattr(self, "_status_checking", False):
+            return
+        self._status_checking = True
+
+        def check_worker() -> None:
+            try:
+                stats = get_index_status(folder)
+                if stats is None:
+                    self.materials_status_text = "Nieprzygotowane (kliknij Przygotuj)"
+                else:
+                    self.materials_status_text = (
+                        f"Gotowe: {stats.total_files} plików | {stats.total_chunks} fragm."
+                    )
+            finally:
+                self._status_checking = False
+
+        threading.Thread(target=check_worker, daemon=True).start()
 
     def sync_materials_label(self) -> None:
         current = self._current_materials_dir()
@@ -318,7 +400,7 @@ class QuizMenuBarApp(rumps.App):
                 self.materials_menu.title = f"Materiały: {short}"
             if not self._index_lock.locked():
                 self._refresh_materials_status(current)
-        elif current and not self._index_lock.locked() and (self._poll_count % 10 == 0):
+        elif current and not self._index_lock.locked() and (self._poll_count % 150 == 0):
             self._refresh_materials_status(current)
 
         if self.materials_status_text is not None:
@@ -331,7 +413,10 @@ class QuizMenuBarApp(rumps.App):
 
         def worker() -> None:
             try:
-                _, stats = sync_index(folder, force_rebuild=force_rebuild)
+                from quiz_helper.config import get_search_mode
+
+                build_vecs = get_search_mode() in ("balanced", "best")
+                _, stats = sync_index(folder, force_rebuild=force_rebuild, build_vectors=build_vecs)
                 self.materials_status_text = (
                     f"Gotowe: {stats.total_files} plików | {stats.total_chunks} fragm."
                 )
@@ -439,6 +524,7 @@ class QuizMenuBarApp(rumps.App):
             TRIGGER_PATH.unlink(missing_ok=True)
             self.check_now(None)
         self.sync_topic_checkmarks()
+        self.sync_search_mode_checkmarks()
         self.sync_materials_label()
         if not ANSWER_PATH.exists():
             return

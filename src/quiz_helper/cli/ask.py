@@ -130,8 +130,9 @@ def build_materials_context(image_path: Path) -> tuple[str, list[tuple[str, Path
         ocr_text = ocr_image_path(image_path)
         if not ocr_text:
             return "", []
-        hits = search_materials(materials_dir, ocr_text, limit=6, max_total_chars=6000)
-    except Exception:
+        hits = search_materials(materials_dir, ocr_text, limit=6, max_total_chars=6000, auto_sync=False)
+    except Exception as exc:
+        print(f"Ostrzeżenie: błąd wyszukiwania materiałów ({exc})", file=sys.stderr)
         return "", []
 
     if not hits:
