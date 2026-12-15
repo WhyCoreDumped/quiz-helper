@@ -1,13 +1,13 @@
 # Architecture Decisions & Empirical Benchmarks
 
-This document records the key architectural decisions for the `quiz-helper` document processing and indexing pipeline, backed by empirical benchmarks on the real-life Polish/English academic dataset at `/home/wpersak/Downloads/rpi/` (8 PDFs, 348 pages total, 19 tables).
+This document records the key architectural decisions for the `quiz-helper` document processing and indexing pipeline, backed by empirical benchmarks on a Polish/English academic PDF dataset (8 PDFs, 348 pages total, 19 tables).
 
 ---
 
 ## ADR-001: Unified Markdown Extraction (`pymupdf4llm` + `markitdown` + Smart OCR)
 
 - **Decision**: Convert all supported formats (`.pdf`, `.pptx`, `.docx`, `.doc`, `.xlsx`, `.html`, `.md`, `.txt`) into structured page/slide-indexed Markdown first, using `pymupdf4llm.to_markdown(page_chunks=True)` for PDFs, `python-pptx` for slide-indexed PPTX Markdown, `markitdown` for Office/HTML, and `textutil`/`soffice` fallback for legacy `.doc`.
-- **Empirical Evidence (`/home/wpersak/Downloads/rpi/`)**:
+- **Empirical Evidence (sample academic PDF dataset)**:
   - Compared `pymupdf4llm` vs. raw `pymupdf.get_text("text")` on `RPI_2026_1`, `RPI_2026_7`, and `RPI_SkalMetZwin_26_27`.
   - Raw `pymupdf` duplicated PowerPoint shadow/overlay text layers (inflating Polish word counts on titles), whereas `pymupdf4llm` deduplicated them cleanly, preserved `100%` of Polish diacritics (`0` `\ufffd` chars), converted Wingdings bullets (`\uf0d8`) to `- `, emitted 38–64 `#`/`##`/`###` headings per deck, and extracted `19/19` tables as valid Markdown pipe tables.
   - Inspecting the 8 low-text pages (`< 50` chars) showed `0` full-page scans, 4 diagram slides with large embedded figures (`35%–68%` of page area), and 4 sparse divider slides with small decorative icons (`2%–8%` area). Triggering OCR only when `len(text) < 20` with images **or** `len(text) < 50` with an image covering `>= 35%` of page area captures diagram text without wasting OCR on divider icons.

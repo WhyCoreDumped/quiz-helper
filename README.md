@@ -21,7 +21,7 @@ Lekki asystent na górny pasek menu macOS do szybkiego sprawdzania pytań testow
 
 ## Wymagania
 - **macOS** (wykorzystuje `screencapture`, `osascript`, `textutil`, Apple `Vision`, `Quartz`, `AppKit`)
-- **Python 3.11+**
+- **Python 3.12+** oraz **[`uv`](https://docs.astral.sh/uv/)**
 - Zalogowane **[Antigravity CLI (`agy`)](https://antigravity.google/)** (`agy login`)
 
 ---
@@ -32,9 +32,7 @@ Lekki asystent na górny pasek menu macOS do szybkiego sprawdzania pytań testow
 git clone https://github.com/WhyCoreDumped/quiz-helper.git
 cd quiz-helper
 
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+uv sync
 
 cp .env.example .env
 ```
