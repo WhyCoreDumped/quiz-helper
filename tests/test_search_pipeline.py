@@ -26,6 +26,16 @@ def test_build_fts_queries_drops_option_letters_and_handles_punctuation():
     assert "AND" in and_q
 
 
+def test_build_fts_queries_preserves_short_acronyms_and_2d_3d():
+    _, or_q = idx_mod.build_fts_queries("Porównanie modeli 2D i 3D oraz AI na IP")
+    or_terms = or_q.split(" OR ")
+    assert '"2d"' in or_terms
+    assert '"3d"' in or_terms
+    assert '"ai"' in or_terms
+    assert '"ip"' in or_terms
+    assert '"na"' not in or_terms
+
+
 def test_get_search_mode_validation(tmp_path: Path, monkeypatch):
     from quiz_helper import config as cfg
 

@@ -389,14 +389,18 @@ _FOLDED_STOPWORDS = {fold_polish(w).lower() for w in STOPWORDS}
 
 
 def build_fts_queries(query_text: str, max_terms: int = 24) -> tuple[str, str]:
-    """Turn OCR text into tiered (AND, OR) FTS5 queries with Polish folding and no 1-char wildcards."""
-    folded = fold_polish(query_text).lower()
-    raw_tokens = re.findall(r"[0-9a-z_]+", folded)
+    """Turn OCR text into tiered (AND, OR) FTS5 queries with Polish folding and acronym support."""
+    folded = fold_polish(query_text)
+    raw_tokens = re.findall(r"[0-9A-Za-z_]+", folded)
     clean_tokens: list[str] = []
     seen_tok: set[str] = set()
 
-    for tok in raw_tokens:
-        if len(tok) < 3 or tok in _FOLDED_STOPWORDS or tok in seen_tok:
+    for raw_tok in raw_tokens:
+        tok = raw_tok.lower()
+        is_short_acronym = len(tok) == 2 and (
+            raw_tok.isupper() or any(ch.isdigit() for ch in raw_tok)
+        )
+        if (len(tok) < 3 and not is_short_acronym) or tok in _FOLDED_STOPWORDS or tok in seen_tok:
             continue
         seen_tok.add(tok)
         clean_tokens.append(tok)
